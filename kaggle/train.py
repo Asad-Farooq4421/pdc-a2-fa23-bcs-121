@@ -56,7 +56,7 @@ def deterministic_split(seed: int, food_dir: Path, tr=0.70, te=0.20):
 
 class Food101Dataset(Dataset):
     def __init__(self, samples, img_root: Path, transform=None):
-        self.samples = samples  # list of (image_id, class_idx)
+        self.samples = samples
         self.img_root = img_root
         self.transform = transform
 
@@ -89,6 +89,39 @@ def evaluate(model, loader, device):
     return correct / total if total > 0 else 0.0
 
 
+def benchmark_single_gpu(train_loader, num_classes):
+    print("=== BENCHMARK: 1-GPU SINGLE EPOCH TIMING ===")
+    single_dev = torch.device("cuda:0")
+    bench_model = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V2)
+    bench_model.fc = nn.Linear(bench_model.fc.in_features, num_classes)
+    bench_model = bench_model.to(single_dev)
+
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+    optimizer = torch.optim.AdamW(bench_model.parameters(), lr=3e-4, weight_decay=1e-4)
+    scaler = torch.amp.GradScaler("cuda")
+
+    bench_model.train()
+    torch.cuda.synchronize()
+    t0 = time.time()
+    for images, labels in train_loader:
+        images = images.to(single_dev, non_blocking=True)
+        labels = labels.to(single_dev, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda"):
+            outputs = bench_model(images)
+            loss = criterion(outputs, labels)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+    torch.cuda.synchronize()
+    one_gpu_sec = time.time() - t0
+    print(f"[Speedup Benchmark] 1-GPU Epoch Time: {one_gpu_sec:.2f}s")
+
+    del bench_model, optimizer, scaler
+    torch.cuda.empty_cache()
+    return one_gpu_sec
+
+
 def main():
     torch.manual_seed(SEED)
     random.seed(SEED)
@@ -105,7 +138,6 @@ def main():
     class_to_idx = {c: i for i, c in enumerate(classes)}
     print(f"Split ready: classes={len(classes)}, train={len(train_ids)}, test={len(test_ids)}")
 
-    # Check if checkpoint exists (Retrain vs First Run)
     ckpt_dir = INPUT_DIR / "fa23-bcs-121-food101-checkpoints"
     batch_dir = INPUT_DIR / "fa23-bcs-121-food101-batches"
     ckpt_path = ckpt_dir / "model.pt"
@@ -146,7 +178,6 @@ def main():
             ver_num = 2
         model_version = f"build-{ver_num}"
 
-        # Find latest batch CSV (exclude batch_00.csv placeholder)
         csv_files = sorted([f for f in batch_dir.glob("*.csv") if f.name != "batch_00.csv"])
         if not csv_files:
             raise RuntimeError("Retrain triggered but no new batch CSV found in batches dataset!")
@@ -187,6 +218,10 @@ def main():
         num_workers=NUM_WORKERS, pin_memory=True
     )
 
+    one_gpu_sec = None
+    if not is_retrain and gpu_count > 1:
+        one_gpu_sec = benchmark_single_gpu(train_loader, len(classes))
+
     model = model.to(device)
     if gpu_count > 1:
         model = nn.DataParallel(model)
@@ -197,7 +232,9 @@ def main():
     scaler = torch.amp.GradScaler("cuda")
 
     start_time = time.time()
+    epoch_times = []
     for epoch in range(1, epochs + 1):
+        torch.cuda.synchronize()
         ep_start = time.time()
         model.train()
         running_loss = 0.0
@@ -214,8 +251,15 @@ def main():
             running_loss += loss.item()
 
         scheduler.step()
+        torch.cuda.synchronize()
         ep_sec = time.time() - ep_start
-        print(f"Epoch [{epoch}/{epochs}] - Loss: {running_loss / len(train_loader):.4f} - Time: {ep_sec:.1f}s")
+        epoch_times.append(ep_sec)
+        print(f"Epoch [{epoch}/{epochs}] - Loss: {running_loss / len(train_loader):.4f} - Time: {ep_sec:.2f}s")
+
+    if one_gpu_sec is not None and epoch_times:
+        avg_two_gpu_sec = sum(epoch_times) / len(epoch_times)
+        speedup = one_gpu_sec / avg_two_gpu_sec
+        print(f"[Speedup Summary] 1-GPU: {one_gpu_sec:.2f}s | 2-GPU Avg: {avg_two_gpu_sec:.2f}s | Speedup: {speedup:.2f}x")
 
     val_acc = evaluate(model, test_loader, device)
     total_minutes = round((time.time() - start_time) / 60.0, 2)
@@ -225,7 +269,6 @@ def main():
         first_gpus = gpu_count
         first_train_minutes = total_minutes
 
-    # Unwrap DataParallel before saving
     raw_model = model.module if hasattr(model, "module") else model
     torch.save({
         "model_state_dict": raw_model.state_dict(),
