@@ -6,3 +6,5 @@ food-101/
 train.txt
 test.txt
 .env
+app/model.pt
+app/model.pt
